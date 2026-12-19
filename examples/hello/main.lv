@@ -1,0 +1,21 @@
+import levitate
+
+app = levitate.app()
+
+// Static route
+app.get("/", function(req) {
+    return levitate.text("Hello from Levitate!")
+})
+
+// Path parameter + HTML/plain text helpers
+app.get("/hello/:name", function(req) {
+    return levitate.text("Hello, " + req.param("name") + "!")
+})
+
+// Map return values are serialized as JSON automatically
+app.get("/info", function(req) {
+    return {"framework": "levitate", "version": levitate.VERSION}
+})
+
+print("Levitate hello example listening on http://127.0.0.1:3000")
+levitate.serve(app, "127.0.0.1:3000")

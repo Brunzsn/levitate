@@ -1,0 +1,9 @@
+/target
+/examples/*/src/
+/benchmarks/.loadgen
+/benchmarks/.loadgen.exe
+/benchmarks/levitate-server/src/
+/lv.exe
+__pycache__/
+*.pyc
+/benchmarks/.loadgen.pdb

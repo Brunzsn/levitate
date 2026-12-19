@@ -1,0 +1,18 @@
+import levitate
+
+app = levitate.app()
+
+app.get("/", function(req) {
+    return levitate.text("hello")
+})
+
+app.get("/json", function(req) {
+    return {"message": "hello", "ok": true}
+})
+
+app.get("/users/:id", function(req) {
+    return {"id": req.param("id")}
+})
+
+print("READY")
+levitate.serve(app, "127.0.0.1:39001")

@@ -1,0 +1,23 @@
+[package]
+name = "levitate"
+version = "0.1.0"
+edition = "2024"
+description = "Hyper-powered HTTP server framework for the Levitas language, exposed as a Levitas dynamic native plugin."
+license = "MIT"
+
+[lib]
+name = "levitate"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+levitas-plugin = { path = "../Levitas/crates/plugin" }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+form_urlencoded = "1"
+percent-encoding = "2"

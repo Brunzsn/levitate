@@ -1,0 +1,100 @@
+import levitate
+from std.cell import cell
+
+app = levitate.app()
+
+// Shared mutable state across requests uses a cell (closure captures are
+// read-only snapshots).
+visits = cell(0)
+
+// Global middleware: count requests, then add a header to every response.
+app.before(function(req) {
+    visits.set(visits.get() + 1)
+    return none
+})
+app.after(function(req, res) {
+    return res.with_header("X-Levitate", "yes")
+})
+
+// Static HTML page
+app.get("/", function(req) {
+    return levitate.html("<h1>Levitate API</h1>")
+})
+
+// Path parameter + JSON auto-conversion
+app.get("/users/:id", function(req) {
+    return {"id": req.param("id"), "visits": visits.get()}
+})
+
+// Query parameters: first-wins map plus all values
+app.get("/search", function(req) {
+    return {
+        "q": req.query_param("q"),
+        "tags": req.query_all("tag"),
+        "query": req.query,
+    }
+})
+
+// JSON body echo with 201 status
+app.post("/echo", function(req) {
+    return levitate.json({"echo": req.json()}).with_status(201)
+})
+
+// URL-encoded form body
+app.post("/form", function(req) {
+    return req.form()
+})
+
+// Trailing wildcard captures the remaining path
+app.get("/files/*path", function(req) {
+    return levitate.text("requested file: " + req.param("path"))
+})
+
+// Immutable response builders return a new response
+app.get("/created", function(req) {
+    return levitate.text("created")
+        .with_status(201)
+        .with_header("X-Kind", "demo")
+})
+
+// Uncaught errors become 500 responses; catch them to customize.
+app.get("/boom", function(req) {
+    throw "boom"
+})
+
+app.get("/stats", function(req) {
+    return {"visits": visits.get()}
+})
+
+// Nested router mounted under /api: its own before hook guards only its routes.
+api = levitate.app()
+api.before(function(req) {
+    if req.header("X-Api-Key") != "secret" {
+        return levitate.json({"error": "unauthorized"}).with_status(401)
+    }
+    return none
+})
+api.get("/ping", function(req) {
+    return levitate.text("pong")
+})
+api.get("/items/:id", function(req) {
+    return {"item": req.param("id"), "query": req.query_param("q")}
+})
+app.nest("/api", api)
+
+// Fallback for unmatched routes
+app.fallback(function(req) {
+    return levitate.json({
+        "error": "not found",
+        "method": req.method,
+        "path": req.path,
+    }).with_status(404)
+})
+
+// serve blocks until Ctrl-C (or max_requests) and returns a stats map.
+stats = levitate.serve(app, "127.0.0.1:3000", {
+    "on_ready": function(addr) {
+        print("Levitate API listening on http://" + addr)
+    },
+})
+print("stopped after", stats["requests"], "request(s)")
