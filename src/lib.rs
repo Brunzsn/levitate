@@ -26,6 +26,7 @@
 //! transport underneath.
 
 mod app;
+mod async_server;
 mod json;
 mod request;
 mod response;
@@ -33,6 +34,7 @@ mod router;
 mod server;
 
 use crate::app::{App, app_type};
+use crate::async_server::server_type;
 use crate::request::request_type;
 use crate::response::{
     ResponseData, bytes_response, html_response, json_response, redirect_response, response_type,
@@ -47,6 +49,11 @@ fn api_app(ctx: &mut Context, _args: &[Value]) -> NativeResult {
 fn api_serve(ctx: &mut Context, args: &[Value]) -> NativeResult {
     let app = ctx.host_ref::<App>(&args[0])?.clone();
     server::serve_with_args(ctx, &app, &args[1..])
+}
+
+fn api_bind(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    let app = ctx.host_ref::<App>(&args[0])?.clone();
+    async_server::bind_with_args(ctx, &app, &args[1..])
 }
 
 fn api_text(ctx: &mut Context, args: &[Value]) -> NativeResult {
@@ -99,6 +106,7 @@ export_module! {
     functions = {
         "app" => arity::exact(0) => api_app,
         "serve" => arity::range(2, Some(3)) => api_serve,
+        "bind" => arity::range(2, Some(3)) => api_bind,
         "text" => arity::exact(1) => api_text,
         "html" => arity::exact(1) => api_html,
         "json" => arity::exact(1) => api_json,
@@ -109,5 +117,5 @@ export_module! {
     constants = {
         "VERSION" => version_const,
     },
-    host_types = [app_type, request_type, response_type],
+    host_types = [app_type, request_type, response_type, server_type],
 }

@@ -31,11 +31,11 @@ use tokio::sync::{oneshot, watch};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-struct ServerOptions {
-    max_requests: Option<u64>,
-    workers: Option<usize>,
-    max_body_bytes: usize,
-    on_ready: Option<Callback>,
+pub(crate) struct ServerOptions {
+    pub(crate) max_requests: Option<u64>,
+    pub(crate) workers: Option<usize>,
+    pub(crate) max_body_bytes: usize,
+    pub(crate) on_ready: Option<Callback>,
 }
 
 impl Default for ServerOptions {
@@ -50,7 +50,7 @@ impl Default for ServerOptions {
 }
 
 impl ServerOptions {
-    fn parse(ctx: &mut Context, value: &Value) -> Result<Self, Error> {
+    pub(crate) fn parse(ctx: &mut Context, value: &Value) -> Result<Self, Error> {
         if value.tag() == levitas_plugin::abi::LV_TAG_NONE {
             return Ok(ServerOptions::default());
         }
@@ -134,23 +134,23 @@ pub fn serve_with_args(ctx: &mut Context, app: &App, args: &[Value]) -> Result<V
     serve(ctx, app, &address, options)
 }
 
-fn error_response(status: u16, message: &str) -> ResponseData {
+pub(crate) fn error_response(status: u16, message: &str) -> ResponseData {
     ResponseData::text(status, message.to_string())
 }
 
-fn method_not_allowed_response(allowed: &[String]) -> ResponseData {
+pub(crate) fn method_not_allowed_response(allowed: &[String]) -> ResponseData {
     let mut response = ResponseData::text(405, "method not allowed".to_string());
     let _ = response.set_header("allow", &allowed.join(", "));
     response
 }
 
-fn auto_options_response(allowed: &[String]) -> ResponseData {
+pub(crate) fn auto_options_response(allowed: &[String]) -> ResponseData {
     let mut response = ResponseData::empty(204);
     let _ = response.set_header("allow", &allowed.join(", "));
     response
 }
 
-fn status_message(err: &Error) -> String {
+pub(crate) fn status_message(err: &Error) -> String {
     format!("internal server error: {}", err)
 }
 
@@ -166,7 +166,7 @@ fn invoke_terminal(ctx: &mut Context, callback: &Callback, req_value: &Value) ->
     }
 }
 
-fn apply_after(
+pub(crate) fn apply_after(
     ctx: &mut Context,
     hook: &Callback,
     req_value: &Value,
@@ -302,7 +302,10 @@ fn dispatch_request(
 }
 
 /// Build a hyper response from response data, handling HEAD and bodyless statuses.
-fn response_to_hyper(response: ResponseData, request_method: &str) -> HyperResponse<Full<Bytes>> {
+pub(crate) fn response_to_hyper(
+    response: ResponseData,
+    request_method: &str,
+) -> HyperResponse<Full<Bytes>> {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let status_forbids_body =
         matches!(response.status, 204 | 304) || (100..=199).contains(&response.status);
@@ -342,7 +345,7 @@ fn response_to_hyper(response: ResponseData, request_method: &str) -> HyperRespo
     })
 }
 
-fn collect_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn collect_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     let mut output: Vec<(String, String)> = Vec::new();
     for (name, value) in headers {
         let key = name.as_str().to_ascii_lowercase();
@@ -354,12 +357,13 @@ fn collect_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     output
 }
 
-async fn handle_hyper_request(
+/// Read one hyper request into owned data, enforcing the body limit. On
+/// failure returns the ready-made 413/400 hyper response.
+pub(crate) async fn read_http_request(
     request: HyperRequest<Incoming>,
     peer: String,
-    work_tx: Sender<WorkItem>,
     max_body: usize,
-) -> HyperResponse<Full<Bytes>> {
+) -> Result<(RequestData, String), HyperResponse<Full<Bytes>>> {
     let method = request.method().as_str().to_string();
     let mut raw_path = request.uri().path().to_string();
     if raw_path.is_empty() {
@@ -373,7 +377,10 @@ async fn handle_hyper_request(
         .and_then(|value| value.to_str().ok())
         .and_then(|text| text.trim().parse::<u64>().ok());
     if max_body > 0 && declared_length.is_some_and(|length| length > max_body as u64) {
-        return response_to_hyper(error_response(413, "payload too large"), &method);
+        return Err(response_to_hyper(
+            error_response(413, "payload too large"),
+            &method,
+        ));
     }
 
     let headers = collect_headers(request.headers());
@@ -386,19 +393,19 @@ async fn handle_hyper_request(
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
                     if max_body > 0 && buffer.len() + data.len() > max_body {
-                        return response_to_hyper(
+                        return Err(response_to_hyper(
                             error_response(413, "payload too large"),
                             &method,
-                        );
+                        ));
                     }
                     buffer.extend_from_slice(&data);
                 }
             }
             Some(Err(err)) => {
-                return response_to_hyper(
+                return Err(response_to_hyper(
                     error_response(400, &format!("failed to read request body: {}", err)),
                     &method,
-                );
+                ));
             }
         }
     }
@@ -411,6 +418,19 @@ async fn handle_hyper_request(
         Bytes::from(buffer),
         peer,
     );
+    Ok((request_data, method))
+}
+
+async fn handle_hyper_request(
+    request: HyperRequest<Incoming>,
+    peer: String,
+    work_tx: Sender<WorkItem>,
+    max_body: usize,
+) -> HyperResponse<Full<Bytes>> {
+    let (request_data, method) = match read_http_request(request, peer, max_body).await {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
     if work_tx
         .send(WorkItem {

@@ -1,6 +1,8 @@
 //! Application/router host type: route registration, middleware hooks,
 //! fallback handlers, nesting, and route inspection.
 
+use crate::async_server;
+use crate::request::{DispatchTarget, Request};
 use crate::router::{RouteMeta, RoutePattern, Segment, parse_pattern};
 use crate::server;
 use levitas_plugin::abi::LV_TAG_FUNCTION;
@@ -14,6 +16,9 @@ pub struct Route {
     pub method: String,
     pub pattern: RoutePattern,
     pub handler: Callback,
+    /// Strong callable handle used by the script-driven async server loop
+    /// (`app.handle(req)` returns an awaitable task via `task_scope`).
+    pub handler_value: Value,
     /// Inner before hooks in execution order (outer nested scope first).
     pub inner_before: Vec<Callback>,
     /// Inner after hooks in execution order (inner first, outer last).
@@ -35,6 +40,7 @@ pub struct RouterState {
     pub before: Vec<Callback>,
     pub after: Vec<Callback>,
     pub fallback: Option<Callback>,
+    pub fallback_value: Option<Value>,
 }
 
 /// Shared router state. Cloning an `App` wraps the same state.
@@ -49,6 +55,7 @@ pub struct RouterSnapshot {
     pub before: Vec<Callback>,
     pub after: Vec<Callback>,
     pub fallback: Option<Callback>,
+    pub fallback_value: Option<Value>,
 }
 
 fn lock_state(state: &Mutex<RouterState>) -> MutexGuard<'_, RouterState> {
@@ -65,6 +72,7 @@ impl App {
                 before: Vec::new(),
                 after: Vec::new(),
                 fallback: None,
+                fallback_value: None,
             })),
         }
     }
@@ -76,6 +84,7 @@ impl App {
             before: state.before.clone(),
             after: state.after.clone(),
             fallback: state.fallback.clone(),
+            fallback_value: state.fallback_value.clone(),
         }
     }
 }
@@ -152,6 +161,7 @@ fn register(
         method,
         pattern,
         handler: callback,
+        handler_value: handler.clone(),
         inner_before,
         inner_after,
     };
@@ -234,6 +244,7 @@ fn app_fallback(ctx: &mut Context, app: &App, args: &[Value]) -> NativeResult {
     {
         let mut state = lock_state(&app.state);
         state.fallback = Some(callback);
+        state.fallback_value = Some(args[0].clone());
     }
     return_app(ctx, app)
 }
@@ -293,6 +304,7 @@ fn merge_nested(
             method: route.method,
             pattern,
             handler: route.handler,
+            handler_value: route.handler_value,
             inner_before,
             inner_after,
         });
@@ -340,6 +352,25 @@ fn app_serve(ctx: &mut Context, app: &App, args: &[Value]) -> NativeResult {
     server::serve_with_args(ctx, app, args)
 }
 
+/// Return an awaitable task for the request's terminal handler (or fallback).
+/// `task_scope` adopts an async handler's returned task automatically, so
+/// `await app.handle(req)` works uniformly for sync and async handlers.
+fn app_handle(ctx: &mut Context, _app: &App, args: &[Value]) -> NativeResult {
+    let request = ctx.host_ref::<Request>(&args[0])?;
+    let target = request.dispatch();
+    match target {
+        DispatchTarget::Handler(callable) | DispatchTarget::Fallback(callable) => {
+            let callable = callable.clone();
+            ctx.task_scope(&callable, &[args[0].clone()], false)
+        }
+        DispatchTarget::Precomputed => ctx.task_yield_now(),
+    }
+}
+
+fn app_bind(ctx: &mut Context, app: &App, args: &[Value]) -> NativeResult {
+    async_server::bind_with_args(ctx, app, args)
+}
+
 fn app_display(app: &App) -> String {
     let count = lock_state(&app.state).routes.len();
     format!("app({} route{})", count, if count == 1 { "" } else { "s" })
@@ -371,5 +402,7 @@ pub fn app_type() -> HostType<App> {
         .mutating_method("nest", arity::exact(2), app_nest)
         .mutating_method("merge", arity::exact(1), app_merge)
         .read_only_method("routes", arity::exact(0), app_routes)
+        .read_only_method("handle", arity::exact(1), app_handle)
         .mutating_method("serve", arity::range(1, Some(2)), app_serve)
+        .read_only_method("bind", arity::range(1, Some(2)), app_bind)
 }

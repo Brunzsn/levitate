@@ -5,6 +5,8 @@ use crate::json;
 use crate::router::{decode_request_segments, normalize_request_path};
 use bytes::Bytes;
 use levitas_plugin::{Context, Error, HostType, NativeResult, Value, arity};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Owned request data independent of the Levitas engine.
@@ -51,21 +53,60 @@ impl RequestData {
     }
 }
 
+/// What `app.handle(req)` should dispatch for a request prepared by the
+/// script-driven async server loop.
+#[derive(Clone)]
+pub enum DispatchTarget {
+    Handler(Value),
+    Fallback(Value),
+    Precomputed,
+}
+
+type DispatchSlot = Rc<RefCell<DispatchTarget>>;
+
 /// Owned Levitas host value wrapping request data.
 #[derive(Clone)]
 pub struct Request {
     data: Arc<RequestData>,
+    id: i64,
+    dispatch: DispatchSlot,
 }
 
 impl Request {
+    /// Request value used by the blocking `serve` pipeline (no async reply id).
     pub fn new(data: RequestData) -> Self {
         Request {
             data: Arc::new(data),
+            id: 0,
+            dispatch: Rc::new(RefCell::new(DispatchTarget::Precomputed)),
+        }
+    }
+
+    /// Request value handed to script code by `await server.next()`.
+    pub fn with_dispatch(data: RequestData, id: i64, target: DispatchTarget) -> Self {
+        Request {
+            data: Arc::new(data),
+            id,
+            dispatch: Rc::new(RefCell::new(target)),
         }
     }
 
     pub fn data(&self) -> &RequestData {
         &self.data
+    }
+
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    pub fn dispatch(&self) -> DispatchTarget {
+        self.dispatch.borrow().clone()
+    }
+
+    /// Mark a short-circuited/precomputed request so `app.handle(req)`
+    /// resolves without invoking a terminal handler.
+    pub fn precompute(&self) {
+        *self.dispatch.borrow_mut() = DispatchTarget::Precomputed;
     }
 }
 
@@ -89,6 +130,7 @@ pub fn request_type() -> HostType<Request> {
         .property("params", request_property_params)
         .property("body", request_property_body)
         .property("remote_addr", request_property_remote_addr)
+        .property("id", request_property_id)
 }
 
 fn request_display(request: &Request) -> String {
@@ -226,6 +268,11 @@ fn request_property_body(ctx: &mut Context, request: &Request) -> NativeResult {
 fn request_property_remote_addr(ctx: &mut Context, request: &Request) -> NativeResult {
     let _ = ctx;
     Ok(Value::str(&request.data().remote_addr))
+}
+
+fn request_property_id(ctx: &mut Context, request: &Request) -> NativeResult {
+    let _ = ctx;
+    Ok(Value::int(request.id()))
 }
 
 #[cfg(test)]

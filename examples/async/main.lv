@@ -1,0 +1,57 @@
+import levitate
+from std.time import sleep
+
+app = levitate.app()
+
+// Middleware stays synchronous in the script-driven loop: its result must be
+// inspected before the loop moves on.
+app.before(function(req) {
+    return none
+})
+app.after(function(req, res) {
+    return res.with_header("X-Levitate", "async")
+})
+
+// Regular synchronous handlers work exactly as with serve().
+app.get("/", function(req) {
+    return levitate.text("Hello from Levitate!")
+})
+
+// Async handlers are awaited by the Levitas VM itself, so sleeps/I/O stay
+// cancellable and do not block the isolate.
+app.get("/slow", async function(req) {
+    await sleep(50)
+    return {"ok": true, "path": req.path}
+})
+
+app.get("/users/:id", async function(req) {
+    await sleep(10)
+    return levitate.json({"id": req.param("id")})
+})
+
+app.get("/boom", async function(req) {
+    throw "async boom"
+})
+
+// Driver loop for the low-level async server surface.
+server = levitate.bind(app, "127.0.0.1:3000", {
+    "max_requests": 100,
+    "on_ready": function(addr) {
+        print("Levitate async example listening on http://" + addr)
+    },
+})
+
+while true {
+    req = await server.next()
+    if req == none {
+        break
+    }
+    try {
+        res = await app.handle(req)
+    } catch e {
+        res = levitate.text("internal server error: " + string(e)).with_status(500)
+    }
+    await server.reply(req.id, res)
+}
+
+print("stopped after", server.requests, "request(s)")

@@ -68,9 +68,11 @@ fallbacks, and typed request/response host values.
   actually imports `levitate`.
 - **Threading:** Tokio + hyper run the network side on worker threads. Script
   callbacks (middleware, handlers, fallbacks, `on_ready`) must execute on the
-  Levitas isolate thread, so requests are handed over a channel to the thread
-  blocked inside `serve`; that thread runs the routing pipeline and sends the
-  response back to hyper.
+  Levitas isolate thread. Blocking `serve` hands requests over a channel to
+  the isolate thread and runs the routing pipeline there; the script-driven
+  async surface (`bind` + `server.next()` / `app.handle(req)` /
+  `server.reply()`) pulls requests on the isolate thread and `await`s sync or
+  async handlers in the Levitas VM.
 
 ---
 
@@ -114,11 +116,13 @@ from the imported module name.
 
 ```powershell
 cargo build
-New-Item -ItemType Directory -Force examples\hello\src, examples\api\src | Out-Null
+New-Item -ItemType Directory -Force examples\hello\src, examples\api\src, examples\async\src | Out-Null
 Copy-Item target\debug\levitate.dll examples\hello\src\
 Copy-Item target\debug\levitate.dll examples\api\src\
+Copy-Item target\debug\levitate.dll examples\async\src\
 lv run examples\hello\main.lv
 lv run examples\api\main.lv
+lv run examples\async\main.lv
 ```
 
 (`examples/*/src/` is gitignored so copied binaries stay out of version control.)
@@ -134,7 +138,8 @@ Everything is exported from the `levitate` module.
 | Export | Signature | Description |
 |---|---|---|
 | `app()` | `() -> app` | Create a new router/application. |
-| `serve` | `(app, address[, options]) -> map` | Bind and serve with hyper; blocks the script until shutdown, then returns stats `{"address": string, "requests": int}`. |
+| `serve` | `(app, address[, options]) -> map` | Bind and serve with hyper; blocks the script until shutdown, then returns stats `{"address": string, "requests": int}`. Handlers/middleware must be synchronous. |
+| `bind` | `(app, address[, options]) -> server` | Bind and start the hyper runtime in the background, returning a `server` handle for the script-driven async loop. Options are the same as `serve`; `on_ready` runs during `bind`. |
 | `text` | `(string) -> response` | 200 `text/plain; charset=utf-8`. |
 | `html` | `(string) -> response` | 200 `text/html; charset=utf-8`. |
 | `json` | `(value) -> response` | 200 `application/json; charset=utf-8` (serializes maps/lists/primitives). |
@@ -148,9 +153,11 @@ Everything is exported from the `levitate` module.
 `"127.0.0.1:0"` for an OS-assigned port (read it from `on_ready` or the
 returned stats map).
 
-### `serve` options
+### `serve` / `bind` options
 
-The optional third argument is a map. Unknown keys are errors.
+The optional options argument is a map. Unknown keys are errors. The same
+options apply to `levitate.serve(app, address, options)`, `app.serve(...)`,
+`levitate.bind(app, address, options)`, and `app.bind(...)`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -171,6 +178,71 @@ Shutdown happens when:
 On normal shutdown `serve` returns a map:
 `{"address": string, "requests": int}`.
 
+### Async server loop (`bind`)
+
+`bind` returns a `server` host value and lets script code drive request
+dispatch. This is the way to use `async function` handlers/fallbacks (and any
+handler that internally `await`s), because `await` then runs in the Levitas VM
+itself:
+
+```levitas
+import levitate
+from std.time import sleep
+
+app = levitate.app()
+app.get("/slow", async function(req) {
+    await sleep(50)
+    return {"ok": true}
+})
+
+server = levitate.bind(app, "127.0.0.1:3000")
+while true {
+    req = await server.next()
+    if req == none { break }
+    try {
+        res = await app.handle(req)
+    } catch e {
+        res = levitate.text("internal server error: " + string(e)).with_status(500)
+    }
+    await server.reply(req.id, res)
+}
+```
+
+How the loop works:
+
+- `await server.next()` waits for the next fully-read request, resolves the
+  route (populating `req.params`), runs `before` hooks, and returns a `request`
+  value (or `none` once the server has shut down/closed or reached
+  `max_requests`).
+- `await app.handle(req)` returns a task created with `task_scope`. The VM
+  `await`s it, so both sync handlers and async handlers work, and async
+  handlers are suspendable/cancellable through normal Levitas task semantics.
+  A matched route's handler or the fallback runs; synthetic responses
+  (`404`/`405`/auto-`OPTIONS`/`before` short-circuit) resolve to `none` and are
+  supplied by `reply` instead.
+- `await server.reply(req.id, res)` converts the handler's return value using
+  the same rules as `serve`, runs scoped and app-level `after` hooks, and sends
+  the response back to hyper. `server.reply(req, res)` also accepts the request
+  value directly.
+- Handler errors propagate through `await app.handle(req)` as catchable script
+  errors; wrap the await in `try`/`catch` if the loop should keep running (as
+  in the example above). `before`/`after` hooks are still synchronous in this
+  loop because the pipeline must inspect/transform their result immediately.
+- Request values produced by `server.next()` carry a positive integer `id`
+  (`req.id`), used to match the reply to the in-flight HTTP exchange. Requests
+  created by blocking `serve` have `id == 0`.
+
+`server` host value:
+
+| Member | Signature | Meaning |
+|---|---|---|
+| `next` | `async () -> request \| none` | Wait for the next request; `none` when closed, cancelled, or `max_requests` is reached. |
+| `reply` | `async (id \| request, value) -> none` | Convert `value` to a response, run `after` hooks, and send it. |
+| `address` | string property | Bound address (useful with `"127.0.0.1:0"`). |
+| `requests` | int property | Number of replies sent so far. |
+| `stats` | `() -> map` | `{"address": string, "requests": int}`. |
+| `close` | `() -> none` | Stop accepting new requests and make pending/future `next()` calls resolve to `none`. |
+
 ### `app` — router
 
 Methods mutate the shared router state and return the same `app` handle, so
@@ -186,7 +258,9 @@ registration can be chained or written as statements.
 | `nest` | `(prefix, other_app) -> app` | Snapshot another app's routes and scoped middleware at call time and mount them under a static prefix (e.g. `/api`). Nested `before`/`after` hooks apply only to the nested routes, wrapping inside the parent app's hooks. A nested app's fallback is not copied; the parent fallback remains in charge. |
 | `merge` | `(other_app) -> app` | Like `nest`, mounted at `/`. |
 | `routes` | `() -> list` | Introspection: list of `{"method": string, "path": string}` (canonical patterns) in registration order. |
+| `handle` | `(req) -> task` | Awaitable dispatch for a request from `server.next()`; run `res = await app.handle(req)` in the async server loop. |
 | `serve` | `(address[, options]) -> map` | Convenience wrapper for `levitate.serve(app, address[, options])`. |
+| `bind` | `(address[, options]) -> server` | Convenience wrapper for `levitate.bind(app, address[, options])`. |
 
 Handlers are called with **one argument**: a `request` host value. Use
 closures to capture configuration; because closure captures are read-only
@@ -239,6 +313,7 @@ inspect them too.
 | `params` | map | Captured path parameters. |
 | `body` | bytes | Raw request body. |
 | `remote_addr` | string | Peer socket address (e.g. `"127.0.0.1:5001"`). |
+| `id` | int | In-flight request id for `server.reply(req.id, res)`; `0` in blocking `serve`. |
 
 **Methods**
 
@@ -293,7 +368,7 @@ A handler, fallback, `before` short-circuit, or `after` replacement may return:
 | `bytes` | `200`, `application/octet-stream`. |
 | `map`, `list`, `int`, `float`, `bool` | `200`, JSON body, `application/json; charset=utf-8`. |
 | `none` | In a handler/fallback: `200` empty body. In an `after` hook: keep the current response. |
-| Anything else (function, module, error, host value other than `response`, task, ...) | Becomes a `500` response via the error path. |
+| Anything else (function, module, error, host value other than `response`, task, ...) | Becomes a `500` response via the error path (in `bind`, the awaited `app.handle(req)` task resolves to the handler's returned value first). |
 
 JSON details: map keys must be strings; non-finite floats (`NaN`, infinity),
 bytes, errors, functions, modules, and host values cannot be serialized as
@@ -301,12 +376,16 @@ JSON. Serialization is compact and preserves map insertion order.
 
 ### Errors
 
-- Thrown script errors inside handlers/hooks/fallbacks do **not** crash the
-  server: they become `500 text/plain` responses with body
+- In blocking `serve`, thrown script errors inside handlers/hooks/fallbacks do
+  **not** crash the server: they become `500 text/plain` responses with body
   `internal server error: <kind>: <message>` (for example
   `internal server error: user: boom` or
-  `internal server error: parse: invalid JSON: ...`). Use `try`/`catch` in
-  the script when a failure should become a different status.
+  `internal server error: parse: invalid JSON: ...`).
+- In the `bind` loop, handler errors surface at `await app.handle(req)` as
+  catchable Levitas errors (same kind/message); wrap the await in `try`/`catch`
+  to convert them to a response and keep the loop running. Errors from
+  `after` hooks and return-value conversion during `server.reply` still become
+  `500` responses automatically.
 - If an `after` hook throws, that hook's error becomes the `500` response and
   remaining `after` hooks are skipped.
 - Invalid route patterns, non-function handlers, invalid option values, invalid
@@ -332,10 +411,11 @@ For each request, on the Levitas isolate thread:
 6. Send the response back to hyper (HEAD and 1xx/204/304 bodies are stripped
    per HTTP rules).
 
-Middleware and handlers must be **synchronous** functions. Async functions
-return a lazy `task` value that Levitas only runs when awaited; Levitate's
-handler contract is a direct synchronous call, so use regular `function(...)`
-handlers.
+In blocking `serve`, middleware and handlers must be **synchronous** functions:
+async functions return a lazy `task` value that `serve`'s direct native call
+cannot await. Use the `bind` / `server.next()` / `app.handle(req)` /
+`server.reply()` loop for `async function` handlers (see **Async server loop**
+above). `before`/`after` middleware hooks remain synchronous in both modes.
 
 ---
 
@@ -344,13 +424,18 @@ handlers.
 - **Hyper/Tokio concurrency, sequential script callbacks.** Connections and
   request bodies are handled concurrently by Tokio workers; script callbacks are
   invoked one at a time on the isolate thread (single-threaded Levitas
-  executor). A slow handler delays later requests on that server. Keep handlers
-  quick; move heavy CPU/blocking work out of process or across isolates in
-  Levitas if needed.
-- **Blocking `serve`.** `serve` is a synchronous native call that blocks the
-  current isolate until shutdown. Register routes/middleware before calling it.
-  Router mutations made after `serve` starts do not affect the running server
-  (the router is snapshotted at startup).
+  executor). A slow handler delays later requests on that server. With `bind`,
+  the script loop itself is sequential unless it spawns tasks (for example
+  `std.task.spawn`) around `app.handle(req)`; in-flight requests queue on the
+  Tokio side. Keep handlers quick; move heavy CPU/blocking work out of process
+  or across isolates in Levitas if needed.
+- **Blocking `serve` vs script-driven `bind`.** `serve` is a synchronous native
+  call that blocks the current isolate until shutdown and only invokes sync
+  handlers. `bind` returns immediately and requires the script loop to await
+  `server.next()`, `app.handle(req)`, and `server.reply(...)`, enabling async
+  handlers. In both modes register routes/middleware before starting the server:
+  each snapshots the router at startup, and later mutations do not affect the
+  running server.
 - **No TLS / HTTP2 yet.** Hyper is configured with HTTP/1.1 only
   (`http1::Builder`); put Levitate behind a TLS reverse proxy such as Caddy,
   nginx, or Traefik for HTTPS. HTTP/2 could be enabled later with
@@ -390,6 +475,16 @@ Peak throughput was **Bun ~29.4k req/s**, **Levitate ~23.2k req/s**, and
 latency percentiles, the FastAPI multi-worker note, methodology, caveats, and
 how to run it yourself.
 
+## Roadmap
+
+[`ROADMAP.md`](ROADMAP.md) lists the remaining shortcomings before Levitate
+is a full framework comparable to Axum, Hono, Elysia, Express, or FastAPI. The
+list was audited against those five frameworks; items fewer than three of them
+provide were removed. It includes planned first-party frontend routing for
+serving Vite `dist` exports (SPA history fallback, static cache policy, safe
+path handling) — Axum has no built-in equivalent (it relies on Tower-HTTP
+`ServeDir`).
+
 ## Repository layout
 
 ```
@@ -402,11 +497,14 @@ levitate/
 │  ├─ request.rs       request host type
 │  ├─ response.rs      response host type + handler return conversion
 │  ├─ json.rs          Levitas ↔ JSON conversion
-│  └─ server.rs        hyper/Tokio server bridge and request pipeline
+│  ├─ server.rs        hyper/Tokio blocking serve bridge and request pipeline
+│  └─ async_server.rs  bind()/next()/reply() script-driven async server loop
 └─ examples/
    ├─ hello/           minimal Levitate server
-   └─ api/             routing, JSON, form, middleware, nesting, fallback demo
+   ├─ api/             routing, JSON, form, middleware, nesting, fallback demo
+   └─ async/           async handlers driven by the bind server loop
  benchmarks/           Levitate vs Bun.serve benchmark harness and results
+ ROADMAP.md            shortcomings and parity checklist to full framework status
 ```
 
 ## Development
